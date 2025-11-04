@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>リアルタイムメッセージプロジェクター</title>
+    <!-- Tailwind CSSの読み込み -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* フォント設定 (日本語に適したNoto Sansを優先) */
+        :root {
+            font-family: 'Inter', 'Noto Sans JP', sans-serif;
+        }
+        /* メッセージリストのスクロールバーを非表示にする（クリーンな投影画面のため） */
+        #message-display::-webkit-scrollbar {
+            display: none;
+        }
+        #message-display {
+            -ms-overflow-style: none; /* IE and Edge */
+            scrollbar-width: none; /* Firefox */
+            min-height: 40vh; /* 最小表示高さを確保 */
+        }
+        /* アプリ全体を画面中央に配置し、レスポンシブに対応 */
+        .app-container {
+            max-width: 1200px;
+            margin: 0 auto;
+            display: grid;
+            gap: 1rem;
+            padding: 1rem;
+        }
+        /* デスクトップでは、表示エリアと入力エリアを横並びにする */
+        @media (min-width: 1024px) {
+            .app-container {
+                grid-template-columns: 2fr 1fr;
+            }
+        }
+    </style>
+</head>
+<body class="bg-gray-50 min-h-screen">
+
+    <div class="app-container">
+        <!-- 投影/表示エリア -->
+        <div class="lg:col-span-1 bg-white shadow-xl rounded-2xl p-6 h-full border-4 border-indigo-600 flex flex-col">
+            <!-- モバイル向けにh1のサイズを調整 -->
+            <h1 class="text-2xl sm:text-3xl font-extrabold text-indigo-700 mb-4 border-b-2 pb-2">リアルタイム投影画面</h1>
+            
+            <!-- 認証情報を表示 (デバッグと識別用) -->
+            <p id="auth-status" class="text-xs text-gray-500 mb-4"></p>
+
+            <!-- メッセージ表示エリア (最新メッセージが下に来るようにflex-col-reverse) -->
+            <div id="message-display" class="flex-grow overflow-y-auto flex flex-col-reverse space-y-4 space-y-reverse">
+                <!-- ここにメッセージが動的に挿入されます -->
+                <p id="loading-indicator" class="text-center text-gray-400 p-8 text-lg">
+                    メッセージを読み込み中...
+                </p>
+            </div>
+        </div>
+
+        <!-- メッセージ入力エリア -->
+        <div class="lg:col-span-1 mt-6 lg:mt-0 bg-white shadow-xl rounded-2xl p-6 border border-gray-200 h-fit sticky top-4">
+            <h2 class="text-2xl font-bold text-gray-800 mb-4">メッセージ入力フォーム</h2>
+            
+            <textarea id="message-input" 
+                      placeholder="投影したいメッセージを入力してください（最大150文字）" 
+                      maxlength="150"
+                      class="w-full p-3 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500 transition duration-150 resize-none h-32 mb-3 shadow-inner"></textarea>
+            
+            <p class="text-sm text-gray-500 mb-4 text-right">
+                <span id="char-count">0</span>/150 文字
+            </p>
+
+            <button id="send-button" 
+                    class="w-full bg-indigo-600 text-white font-semibold py-3 rounded-xl shadow-lg hover:bg-indigo-700 transition duration-150 transform hover:scale-[1.01] disabled:bg-indigo-400 disabled:opacity-75">
+                メッセージを送信
+            </button>
+        </div>
+    </div>
+
+    <!-- Firebaseの読み込み -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, query, orderBy, limit, addDoc, onSnapshot, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Firestoreのデバッグログを有効化
+        setLogLevel('debug');
+
+        // グローバル変数として提供される設定を読み込む
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let db;
+        let auth;
+        let userId = 'unknown';
+
+        const messageInput = document.getElementById('message-input');
+        const sendButton = document.getElementById('send-button');
+        const messageDisplay = document.getElementById('message-display');
+        const authStatus = document.getElementById('auth-status');
+        const charCount = document.getElementById('char-count');
+        const loadingIndicator = document.getElementById('loading-indicator');
+
+        // Firestoreのコレクションパスを定義
+        // 投影アプリとして公開データを使用します: /artifacts/{appId}/public/data/messages
+        const COLLECTION_PATH = `artifacts/${appId}/public/data/messages`;
+
+        /**
+         * メッセージリストをHTMLとしてレンダリングする
+         * @param {Array<Object>} messages - 表示するメッセージの配列
+         */
+        function renderMessages(messages) {
+            messageDisplay.innerHTML = '';
+            
+            if (messages.length === 0) {
+                messageDisplay.innerHTML = '<p class="text-center text-gray-400 p-8 text-lg">まだメッセージがありません。最初のメッセージを入力してください。</p>';
+                return;
+            }
+
+            // メッセージを降順（最新が下）で表示するために、既に降順で取得されているのでそのまま表示
+            messages.forEach(msg => {
+                const isMine = msg.userId === userId;
+                const alignment = isMine ? 'flex-row-reverse' : 'flex-row';
+                const bgColor = isMine ? 'bg-indigo-100 border-indigo-300' : 'bg-gray-100 border-gray-300';
+                
+                // タイムスタンプを読みやすい形式に変換
+                const date = new Date(msg.timestamp);
+                const timeString = date.toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
+
+                const messageHtml = `
+                    <div class="flex ${alignment} items-start">
+                        <!-- 投影画面用にフォントサイズを大幅に拡大 (text-2xl lg:text-3xl) -->
+                        <div class="p-4 ${bgColor} rounded-xl shadow-md max-w-[80%] lg:max-w-[70%] border">
+                            <p class="text-gray-900 text-2xl lg:text-3xl font-bold whitespace-pre-wrap">${msg.text}</p>
+                            <div class="text-sm text-gray-500 mt-2 text-right">
+                                <span>${timeString}</span>
+                                <span class="ml-2 font-mono" title="ユーザーIDの末尾">${msg.userId.substring(0, 4)}...</span>
+                            </div>
+                        </div>
+                    </div>
+                `;
+                messageDisplay.insertAdjacentHTML('beforeend', messageHtml);
+            });
+        }
+
+        /**
+         * Firestoreのリアルタイムリスナーを設定する
+         */
+        function setupRealtimeListener() {
+            if (!db) return;
+
+            // クエリ: メッセージコレクションを参照し、タイムスタンプの降順で最新10件を取得
+            const messagesQuery = query(
+                collection(db, COLLECTION_PATH),
+                orderBy('timestamp', 'desc'), // 新しいメッセージが上に来るようにする
+                limit(10) // 最新10件に制限
+            );
+
+            // リアルタイムリスナーの開始
+            onSnapshot(messagesQuery, (snapshot) => {
+                loadingIndicator.style.display = 'none'; // 読み込みインジケータを非表示
+                const messages = [];
+                snapshot.forEach((doc) => {
+                    const data = doc.data();
+                    // 必要なデータが揃っているか確認
+                    if (data.text && data.timestamp && data.userId) {
+                        messages.push({
+                            id: doc.id,
+                            text: data.text,
+                            timestamp: data.timestamp,
+                            userId: data.userId
+                        });
+                    }
+                });
+                // メッセージは降順で取得されるため、そのままレンダリングに渡す
+                renderMessages(messages);
+            }, (error) => {
+                console.error("リアルタイムリスナーエラー:", error);
+                messageDisplay.innerHTML = '<p class="text-center text-red-500 p-8 text-lg">メッセージの読み込み中にエラーが発生しました。</p>';
+            });
+        }
+
+        /**
+         * メッセージをFirestoreに送信する
+         */
+        async function sendMessage() {
+            const text = messageInput.value.trim();
+            if (!text) {
+                // カスタムモーダルでのエラー通知に置き換えるべきだが、ここでは console.error
+                console.error('メッセージを入力してください。');
+                return;
+            }
+
+            // ボタンを無効化し、送信中のフィードバックを提供
+            sendButton.disabled = true;
+            sendButton.textContent = '送信中...';
+
+            try {
+                // Firestoreに新しいドキュメントを追加
+                await addDoc(collection(db, COLLECTION_PATH), {
+                    text: text,
+                    timestamp: Date.now(), // 現在の時刻をタイムスタンプとして使用
+                    userId: userId,
+                });
+
+                // 成功したら入力フィールドをクリア
+                messageInput.value = '';
+                charCount.textContent = '0';
+                
+            } catch (e) {
+                console.error("メッセージの送信エラー: ", e);
+                // 簡易的なエラー通知
+                alert('メッセージの送信に失敗しました。ネットワークを確認してください。');
+            } finally {
+                // ボタンを有効化に戻し、テキストを元に戻す
+                sendButton.disabled = false;
+                sendButton.textContent = 'メッセージを送信';
+            }
+        }
+
+        /**
+         * 初期化処理
+         */
+        async function initialize() {
+            if (!firebaseConfig) {
+                console.error("Firebase設定が提供されていません。");
+                authStatus.textContent = 'エラー: Firebase設定が見つかりません。';
+                return;
+            }
+            
+            // Firebase初期化
+            const app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+
+            // 認証処理
+            try {
+                if (initialAuthToken) {
+                    // カスタム認証トークンでサインイン
+                    await signInWithCustomToken(auth, initialAuthToken);
+                    authStatus.textContent = `認証状態: 成功 (Custom Token)`;
+                } else {
+                    // トークンがない場合は匿名でサインイン
+                    await signInAnonymously(auth);
+                    authStatus.textContent = `認証状態: 成功 (Anonymous)`;
+                }
+            } catch (e) {
+                console.error("認証エラー:", e);
+                authStatus.textContent = `認証状態: 失敗 - ${e.message}`;
+                return;
+            }
+            
+            // 認証状態の変更を監視し、userIdを設定
+            onAuthStateChanged(auth, (user) => {
+                if (user) {
+                    userId = user.uid;
+                    authStatus.textContent = `UserID: ${userId.substring(0, 8)}... (AppID: ${appId.substring(0, 8)}...)`;
+                    // 認証完了後にリアルタイムリスナーを開始
+                    setupRealtimeListener();
+                } else {
+                    // ユーザーがサインアウトした場合の処理
+                    userId = 'unknown';
+                    authStatus.textContent = '未認証';
+                }
+            });
+
+            // イベントリスナーの設定
+            sendButton.addEventListener('click', sendMessage);
+            
+            // 文字数カウンターの設定
+            messageInput.addEventListener('input', () => {
+                const currentLength = messageInput.value.length;
+                charCount.textContent = currentLength;
+                if (currentLength > 150) {
+                    messageInput.value = messageInput.value.substring(0, 150);
+                    charCount.textContent = '150';
+                }
+            });
+
+            // Enterキーで送信できるようにする (Shift + Enterは改行)
+            messageInput.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault(); // デフォルトの改行を防止
+                    sendMessage();
+                }
+            });
+        }
+
+        initialize();
+    </script>
+</body>
+</html>
